@@ -149,7 +149,7 @@ function handleWriteSync(req, res, isAdminUpload) {
   }
 }
 
-// === API E-mail OTP (inscription / verification compte client) ===
+// === API E-mail OTP (Brevo HTTPS prioritaire pour Render Free, sinon SMTP) ===
 app.post("/auth/send-email-code", async (req, res) => {
   try {
     const email = String((req.body && req.body.email) || "").trim().toLowerCase();
@@ -163,33 +163,68 @@ app.post("/auth/send-email-code", async (req, res) => {
       return res.status(400).json({ ok: false, error: "Code manquant." });
     }
 
+    const fromEmail = (process.env.SMTP_FROM || process.env.SMTP_USER || "").trim();
+    const subject = `Votre code de confirmation Ma Boutique : ${code}`;
+    const textBody = `Bonjour ${name},\n\nVoici votre code de confirmation pour créer votre compte Ma Boutique :\n\n${code}\n\nCe code est valable 15 minutes.\n`;
+    const htmlBody = `<div style="font-family:Arial,sans-serif;max-width:480px;margin:0 auto;padding:24px;border:1px solid #e2e8f0;border-radius:12px;">
+      <h2 style="color:#0f172a;margin-top:0;">Ma Boutique</h2>
+      <p>Bonjour <b>${name.replace(/[<>&"]/g, "")}</b>,</p>
+      <p>Voici votre code de confirmation pour créer votre compte client :</p>
+      <div style="font-size:28px;font-weight:bold;letter-spacing:6px;text-align:center;background:#eff6ff;color:#1d4ed8;padding:16px;border-radius:10px;margin:18px 0;">${code.replace(/[<>&"]/g, "")}</div>
+      <p style="color:#64748b;font-size:13px;">Ce code est valable 15 minutes. Si vous n'êtes pas à l'origine de cette demande, ignorez cet e-mail.</p>
+    </div>`;
+
+    // 1) Brevo API HTTPS (port 443 : fonctionne toujours sur Render gratuit !)
+    const brevoKey = (process.env.BREVO_API_KEY || "").trim();
+    if (brevoKey) {
+      if (!fromEmail) {
+        return res.status(503).json({ ok: false, error: "SMTP_FROM manquant (votre adresse e-mail verifiee sur Brevo)." });
+      }
+      const r = await fetch("https://api.brevo.com/v3/smtp/email", {
+        method: "POST",
+        headers: {
+          "accept": "application/json",
+          "api-key": brevoKey,
+          "content-type": "application/json"
+        },
+        body: JSON.stringify({
+          sender: { name: "Ma Boutique", email: fromEmail },
+          to: [{ email, name }],
+          subject,
+          textContent: textBody,
+          htmlContent: htmlBody
+        })
+      });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        console.error("Erreur envoi Brevo:", r.status, data);
+        return res.status(502).json({ ok: false, error: "Erreur Brevo : " + (data.message || r.status) });
+      }
+      console.log("[BREVO OK] Code OTP envoye a", email);
+      return res.json({ ok: true, sentTo: email, provider: "brevo" });
+    }
+
+    // 2) Repli SMTP classique (VPS / plan payant avec ports 465/587 ouverts)
     const transporter = createTransporter();
     if (!transporter) {
-      console.warn("[SMTP non configure] Code OTP pour", email, ":", code);
+      console.warn("[E-mail non configure] Code OTP pour", email, ":", code);
       return res.status(503).json({
         ok: false,
-        error: "Service e-mail non configure sur le serveur (SMTP_HOST/USER/PASS manquants)."
+        error: "Service e-mail non configure (ajoutez BREVO_API_KEY pour Render gratuit)."
       });
     }
 
-    const from = (process.env.SMTP_FROM || process.env.SMTP_USER).trim();
     await transporter.sendMail({
-      from: `Ma Boutique <${from}>`,
+      from: `Ma Boutique <${fromEmail}>`,
       to: email,
-      subject: `Votre code de confirmation Ma Boutique : ${code}`,
-      text: `Bonjour ${name},\n\nVoici votre code de confirmation pour créer votre compte Ma Boutique :\n\n${code}\n\nCe code est valable 15 minutes.\n`,
-      html: `<div style="font-family:Arial,sans-serif;max-width:480px;margin:0 auto;padding:24px;border:1px solid #e2e8f0;border-radius:12px;">
-        <h2 style="color:#0f172a;margin-top:0;">Ma Boutique</h2>
-        <p>Bonjour <b>${name.replace(/[<>&"]/g, "")}</b>,</p>
-        <p>Voici votre code de confirmation pour créer votre compte client :</p>
-        <div style="font-size:28px;font-weight:bold;letter-spacing:6px;text-align:center;background:#eff6ff;color:#1d4ed8;padding:16px;border-radius:10px;margin:18px 0;">${code.replace(/[<>&"]/g, "")}</div>
-        <p style="color:#64748b;font-size:13px;">Ce code est valable 15 minutes. Si vous n'êtes pas à l'origine de cette demande, ignorez cet e-mail.</p>
-      </div>`
+      subject,
+      text: textBody,
+      html: htmlBody
     });
-
-    res.json({ ok: true, sentTo: email });
+    console.log("[SMTP OK] Code OTP envoye a", email);
+    res.json({ ok: true, sentTo: email, provider: "smtp" });
   } catch (e) {
-    console.error("Erreur envoi SMTP:", e.message);
+    console.error("Erreur envoi e-mail:", e.message);
     res.status(500).json({ ok: false, error: "Echec d'envoi e-mail : " + e.message });
   }
 });
